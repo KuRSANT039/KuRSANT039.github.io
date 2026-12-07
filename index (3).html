@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>Yuz tanish</title>
+<style>
+  html, body { margin: 0; background: #000; color: #fff; font-family: system-ui, sans-serif; min-height: 100%; }
+  body { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  #stage { position: relative; width: 100%; background: #111; }
+  video, canvas { display: block; width: 100%; height: auto; }
+  canvas { position: absolute; inset: 0; height: 100%; }
+  #status { padding: 10px 14px; font-size: 14px; color: #bbb; min-height: 20px; }
+  .row { display: flex; gap: 8px; padding: 0 14px 12px; align-items: center; }
+  .row input { flex: 1; min-width: 0; padding: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #444; background: #111; color: #fff; }
+  button { padding: 10px 14px; font-size: 15px; border: 0; border-radius: 8px; background: #2d7ff9; color: #fff; }
+  button.gray { background: #2a2f3a; }
+  button.danger { background: #c0392b; }
+  #adminBar { justify-content: space-between; color: #aaa; font-size: 14px; }
+  #login { display: none; flex-direction: column; padding: 0 14px 12px; gap: 8px; }
+  #login input { padding: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #444; background: #111; color: #fff; }
+  #admin { display: none; }
+  #list { margin: 0 14px 12px; color: #ccc; }
+  #list div { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #222; }
+  #list button { padding: 6px 10px; font-size: 14px; background: #c0392b; }
+  h3 { margin: 6px 14px; font-size: 15px; color: #ddd; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="status">Yuklanmoqda...</div>
+
+<div id="adminBar" class="row">
+  <span id="adminInfo"></span>
+  <button id="adminBtn" class="gray">Admin</button>
+</div>
+
+<div id="login">
+  <input id="emailInput" type="email" placeholder="Admin email" autocomplete="username">
+  <input id="passInput" type="password" placeholder="Parol" autocomplete="current-password">
+  <div style="display:flex;gap:8px">
+    <button id="loginBtn">Kirish</button>
+    <button id="cancelBtn" class="gray">Bekor qilish</button>
+  </div>
+</div>
+
+<div id="admin">
+  <div class="row">
+    <input id="nameInput" placeholder="Ism (yangi odam qo'shish)">
+    <button id="saveBtn">Saqlash</button>
+  </div>
+  <h3 id="listTitle">Bazadagi odamlar</h3>
+  <div id="list"></div>
+  <div class="row"><button id="clearBtn" class="danger">Hammasini o'chirish</button></div>
+</div>
+
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/dist/face-api.js"></script>
+<script>
+var CFG = window.APP_CONFIG || {};
+var API = (CFG.SUPABASE_URL || "").replace(/\/+$/, "");
+var KEY = CFG.SUPABASE_KEY || "";
+var MODELS = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model/";
+var UNKNOWN = "Notanish inson";
+var PENDING = "Aniqlanmoqda...";
+var THRESHOLD = 0.5;
+
+var video = document.getElementById("video");
+var overlay = document.getElementById("overlay");
+var ctx = overlay.getContext("2d");
+var statusEl = document.getElementById("status");
+var opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
+var lastResults = [];
+var recent = [];
+
+function $(id) { return document.getElementById(id); }
+function say(t) { statusEl.textContent = t; }
+
+/* ---------- Admin sessiyasi ---------- */
+var session = null;
+try { session = JSON.parse(localStorage.getItem("yuz_session")); } catch (e) {}
+
+function saveSession(s) {
+  session = s;
+  try {
+    if (s) localStorage.setItem("yuz_session", JSON.stringify(s));
+    else localStorage.removeItem("yuz_session");
+  } catch (e) {}
+}
+
+function tokenFrom(d, email) {
+  return {
+    access_token: d.access_token,
+    refresh_token: d.refresh_token,
+    expires_at: Date.now() + (d.expires_in - 30) * 1000,
+    email: email
+  };
+}
+
+async function signIn(email, password) {
+  var r = await fetch(API + "/auth/v1/token?grant_type=password", {
+    method: "POST",
+    headers: { apikey: KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: email, password: password })
+  });
+  var d = await r.json();
+  if (!r.ok) throw new Error(d.error_description || d.msg || "Email yoki parol noto'g'ri");
+  saveSession(tokenFrom(d, email));
+}
+
+async function ensureToken() {
+  if (!session) throw new Error("Avval admin sifatida kiring");
+  if (Date.now() < session.expires_at) return session.access_token;
+  var r = await fetch(API + "/auth/v1/token?grant_type=refresh_token", {
+    method: "POST",
+    headers: { apikey: KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ refresh_token: session.refresh_token })
+  });
+  var d = await r.json();
+  if (!r.ok) { saveSession(null); updateAdminUi(); throw new Error("Sessiya tugadi, qayta kiring"); }
+  saveSession(tokenFrom(d, session.email));
+  return session.access_token;
+}
+
+async function adminFetch(path, options) {
+  var token = await ensureToken();
+  options = options || {};
+  options.headers = Object.assign({
+    apikey: KEY,
+    Authorization: "Bearer " + token,
+    "Content-Type": "application/json"
+  }, options.headers || {});
+  var r = await fetch(API + path, options);
+  if (!r.ok) {
+    var t = await r.text();
+    throw new Error("Server " + r.status + ": " + t.slice(0, 120));
+  }
+  return r;
+}
+
+/* ---------- Yuzni serverda solishtirish (hamma uchun) ---------- */
+async function matchRemote(descriptor) {
+  var r = await fetch(API + "/rest/v1/rpc/match_face", {
+    method: "POST",
+    headers: { apikey: KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ q: Array.from(descriptor) })
+  });
+  if (!r.ok) throw new Error("server " + r.status);
+  var rows = await r.json();
+  if (rows.length && rows[0].dist <= THRESHOLD) return rows[0].person_name;
+  return UNKNOWN;
+}
+
+/* ---------- Admin paneli ---------- */
+function updateAdminUi() {
+  var logged = !!session;
+  $("admin").style.display = logged ? "block" : "none";
+  $("adminBtn").textContent = logged ? "Chiqish" : "Admin";
+  $("adminInfo").textContent = logged ? "Admin: " + session.email : "";
+  if (logged) $("login").style.display = "none";
+  if (logged) refreshList();
+}
+
+async function refreshList() {
+  var listEl = $("list");
+  try {
+    var r = await adminFetch("/rest/v1/people?select=id,name&order=name.asc&limit=5000");
+    var rows = await r.json();
+    var groups = {};
+    rows.forEach(function (p) { (groups[p.name] = groups[p.name] || []).push(p.id); });
+    var names = Object.keys(groups);
+    $("listTitle").textContent = "Bazadagi odamlar (" + names.length + ")";
+    listEl.innerHTML = "";
+    if (!names.length) { listEl.textContent = "Baza bo'sh"; return; }
+    names.forEach(function (n) {
+      var row = document.createElement("div");
+      var label = document.createElement("span");
+      label.textContent = n + " (" + groups[n].length + " ta suratda)";
+      var btn = document.createElement("button");
+      btn.textContent = "O'chirish";
+      btn.onclick = function () {
+        confirmTwice(btn, "O'chirish", async function () {
+          await adminFetch("/rest/v1/people?id=in.(" + groups[n].join(",") + ")", {
+            method: "DELETE", headers: { Prefer: "return=minimal" }
+          });
+          say("O'chirildi: " + n);
+          refreshList();
+        });
+      };
+      row.appendChild(label);
+      row.appendChild(btn);
+      listEl.appendChild(row);
+    });
+  } catch (e) {
+    listEl.textContent = "Ro'yxatni yuklab bo'lmadi: " + e.message;
+  }
+}
+
+function confirmTwice(btn, normalText, action) {
+  if (!btn.dataset.sure) {
+    btn.dataset.sure = "1";
+    btn.textContent = "Aniqmi? Qayta bosing";
+    setTimeout(function () { delete btn.dataset.sure; btn.textContent = normalText; }, 4000);
+    return;
+  }
+  delete btn.dataset.sure;
+  btn.textContent = normalText;
+  action().catch(function (e) { say("Xatolik: " + e.message); });
+}
+
+$("adminBtn").onclick = function () {
+  if (session) {
+    fetch(API + "/auth/v1/logout", { method: "POST", headers: { apikey: KEY, Authorization: "Bearer " + session.access_token } }).catch(function () {});
+    saveSession(null);
+    updateAdminUi();
+    say("Chiqildi");
+  } else {
+    $("login").style.display = $("login").style.display === "flex" ? "none" : "flex";
+  }
+};
+$("cancelBtn").onclick = function () { $("login").style.display = "none"; };
+$("loginBtn").onclick = async function () {
+  try {
+    say("Tekshirilmoqda...");
+    await signIn($("emailInput").value.trim(), $("passInput").value);
+    $("passInput").value = "";
+    say("Admin sifatida kirdingiz");
+    updateAdminUi();
+  } catch (e) { say("Kirish xatosi: " + e.message); }
+};
+
+$("saveBtn").onclick = async function () {
+  var input = $("nameInput");
+  var name = input.value.trim();
+  if (!name) { say("Avval ism kiriting"); return; }
+  if (lastResults.length !== 1) { say("Kadrda bitta yuz bo'lishi kerak (topildi: " + lastResults.length + ")"); return; }
+  try {
+    await adminFetch("/rest/v1/people", {
+      method: "POST",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ name: name, descriptor: Array.from(lastResults[0].descriptor) })
+    });
+    input.value = "";
+    say("Saqlandi: " + name);
+    refreshList();
+  } catch (e) { say("Saqlashda xatolik: " + e.message); }
+};
+
+$("clearBtn").onclick = function () {
+  var btn = $("clearBtn");
+  confirmTwice(btn, "Hammasini o'chirish", async function () {
+    await adminFetch("/rest/v1/people?id=gt.0", { method: "DELETE", headers: { Prefer: "return=minimal" } });
+    say("Baza tozalandi");
+    refreshList();
+  });
+};
+
+/* ---------- Kamera va aniqlash ---------- */
+async function start() {
+  if (!API || !KEY || /SIZNING/.test(API + KEY)) {
+    say("config.js to'ldirilmagan: server manzili va kalit kerak");
+    return;
+  }
+  updateAdminUi();
+  try {
+    say("Modellar yuklanmoqda (birinchi marta internet kerak)...");
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODELS),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODELS),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODELS)
+    ]);
+    var stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } }, // orqa kamera
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    overlay.width = video.videoWidth;
+    overlay.height = video.videoHeight;
+    say("");
+    detectLoop();
+    matchLoop();
+  } catch (e) {
+    say("Xatolik: " + e.message);
+  }
+}
+
+async function detectLoop() {
+  try {
+    lastResults = await faceapi.detectAllFaces(video, opts).withFaceLandmarks().withFaceDescriptors();
+    draw();
+  } catch (e) { say("Xatolik: " + e.message); }
+  setTimeout(detectLoop, 200);
+}
+
+var matching = false;
+async function matchLoop() {
+  if (!matching && lastResults.length) {
+    matching = true;
+    var snap = lastResults.slice(0, 3);
+    try {
+      var names = await Promise.all(snap.map(function (r) { return matchRemote(r.descriptor); }));
+      recent = snap.map(function (r, i) {
+        var b = r.detection.box;
+        return { cx: b.x + b.width / 2, cy: b.y + b.height / 2, name: names[i], t: Date.now() };
+      });
+      if (statusEl.textContent.indexOf("Serverga") === 0) say("");
+    } catch (e) {
+      say("Serverga ulanib bo'lmadi");
+    }
+    matching = false;
+  }
+  setTimeout(matchLoop, 500);
+}
+
+function nameFor(box) {
+  var cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+  var best = null, bd = 1e9;
+  recent.forEach(function (m) {
+    var d = Math.hypot(m.cx - cx, m.cy - cy);
+    if (d < bd) { bd = d; best = m; }
+  });
+  if (best && bd < box.width && Date.now() - best.t < 3000) return best.name;
+  return PENDING;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  ctx.lineWidth = 3;
+  ctx.font = "bold 22px system-ui, sans-serif";
+  ctx.textBaseline = "bottom";
+  lastResults.forEach(function (r) {
+    var b = r.detection.box;
+    var name = nameFor(b);
+    var color = name === PENDING ? "#888" : (name === UNKNOWN ? "#e74c3c" : "#2ecc71");
+    ctx.strokeStyle = color;
+    ctx.strokeRect(b.x, b.y, b.width, b.height);
+    var w = ctx.measureText(name).width + 12;
+    ctx.fillStyle = color;
+    ctx.fillRect(b.x, b.y - 30, w, 30);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(name, b.x + 6, b.y - 4);
+  });
+  if (!lastResults.length) { if (!statusEl.textContent) say("Yuz topilmadi"); }
+  else if (statusEl.textContent === "Yuz topilmadi") say("");
+}
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(function () {});
+}
+start();
+</script>
+</body>
+</html>
