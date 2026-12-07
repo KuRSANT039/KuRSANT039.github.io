@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>Yuz tanish</title>
+<style>
+  html, body { margin: 0; background: #000; color: #fff; font-family: system-ui, sans-serif; min-height: 100%; }
+  body { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  #stage { position: relative; width: 100%; background: #111; }
+  video, canvas { display: block; width: 100%; height: auto; }
+  canvas { position: absolute; inset: 0; height: 100%; }
+  #status { padding: 10px 14px; font-size: 14px; color: #bbb; min-height: 20px; }
+  #panel { display: flex; gap: 8px; padding: 0 14px 12px; }
+  #panel input { flex: 1; min-width: 0; padding: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #444; background: #111; color: #fff; }
+  #panel button { padding: 10px 14px; font-size: 16px; border: 0; border-radius: 8px; background: #2d7ff9; color: #fff; }
+  details { margin: 0 14px 18px; color: #ccc; }
+  summary { padding: 8px 0; cursor: pointer; }
+  #list div { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #222; }
+  #list button { background: #c0392b; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="status">Yuklanmoqda...</div>
+<div id="panel">
+  <input id="nameInput" placeholder="Ism (yangi odam qo'shish)">
+  <button id="saveBtn">Saqlash</button>
+</div>
+<details>
+  <summary>Bazadagi odamlar</summary>
+  <div id="list"></div>
+</details>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/dist/face-api.js"></script>
+<script>
+var MODELS = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model/";
+var UNKNOWN = "Notanish inson";
+var video = document.getElementById("video");
+var overlay = document.getElementById("overlay");
+var ctx = overlay.getContext("2d");
+var statusEl = document.getElementById("status");
+var listEl = document.getElementById("list");
+var opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
+var matcher = null;
+var lastResults = [];
+
+/* ---------- Baza (IndexedDB, telefonning o'zida) ---------- */
+function openDb() {
+  return new Promise(function (res, rej) {
+    var r = indexedDB.open("yuz-tanish", 1);
+    r.onupgradeneeded = function () {
+      r.result.createObjectStore("people", { keyPath: "id", autoIncrement: true });
+    };
+    r.onsuccess = function () { res(r.result); };
+    r.onerror = function () { rej(r.error); };
+  });
+}
+function run(mode, fn) {
+  return openDb().then(function (db) {
+    return new Promise(function (res, rej) {
+      var t = db.transaction("people", mode);
+      var req = fn(t.objectStore("people"));
+      t.oncomplete = function () { res(req && req.result); };
+      t.onerror = function () { rej(t.error); };
+    });
+  });
+}
+function allPeople() { return run("readonly", function (s) { return s.getAll(); }); }
+function addPerson(name, descriptor) { return run("readwrite", function (s) { return s.add({ name: name, descriptor: descriptor }); }); }
+function removeById(id) { return run("readwrite", function (s) { return s.delete(id); }); }
+
+async function refreshPeople() {
+  var rows = await allPeople();
+  var groups = {};
+  rows.forEach(function (p) {
+    (groups[p.name] = groups[p.name] || []).push(new Float32Array(p.descriptor));
+  });
+  var labeled = Object.keys(groups).map(function (n) {
+    return new faceapi.LabeledFaceDescriptors(n, groups[n]);
+  });
+  matcher = labeled.length ? new faceapi.FaceMatcher(labeled, 0.5) : null;
+
+  listEl.innerHTML = "";
+  var names = Object.keys(groups);
+  if (!names.length) { listEl.textContent = "Baza bo'sh"; return; }
+  names.forEach(function (n) {
+    var row = document.createElement("div");
+    var label = document.createElement("span");
+    label.textContent = n + " (" + groups[n].length + ")";
+    var btn = document.createElement("button");
+    btn.textContent = "O'chirish";
+    btn.onclick = async function () {
+      if (!btn.dataset.sure) { btn.dataset.sure = "1"; btn.textContent = "Aniqmi?"; return; }
+      var ids = rows.filter(function (p) { return p.name === n; }).map(function (p) { return p.id; });
+      for (var i = 0; i < ids.length; i++) await removeById(ids[i]);
+      refreshPeople();
+    };
+    row.appendChild(label);
+    row.appendChild(btn);
+    listEl.appendChild(row);
+  });
+}
+
+/* ---------- Kamera va aniqlash ---------- */
+async function start() {
+  try {
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+    statusEl.textContent = "Modellar yuklanmoqda (birinchi marta internet kerak)...";
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODELS),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODELS),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODELS)
+    ]);
+    await refreshPeople();
+    var stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } }, // orqa kamera
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    overlay.width = video.videoWidth;
+    overlay.height = video.videoHeight;
+    statusEl.textContent = "";
+    loop();
+  } catch (e) {
+    statusEl.textContent = "Xatolik: " + e.message;
+  }
+}
+
+async function loop() {
+  try {
+    lastResults = await faceapi.detectAllFaces(video, opts).withFaceLandmarks().withFaceDescriptors();
+    draw();
+  } catch (e) {
+    statusEl.textContent = "Xatolik: " + e.message;
+  }
+  setTimeout(loop, 200);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  ctx.lineWidth = 3;
+  ctx.font = "bold 22px system-ui, sans-serif";
+  ctx.textBaseline = "bottom";
+  lastResults.forEach(function (r) {
+    var name = UNKNOWN;
+    if (matcher) {
+      var best = matcher.findBestMatch(r.descriptor);
+      if (best.label !== "unknown") name = best.label;
+    }
+    var color = name === UNKNOWN ? "#e74c3c" : "#2ecc71";
+    var b = r.detection.box;
+    ctx.strokeStyle = color;
+    ctx.strokeRect(b.x, b.y, b.width, b.height);
+    var w = ctx.measureText(name).width + 12;
+    ctx.fillStyle = color;
+    ctx.fillRect(b.x, b.y - 30, w, 30);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(name, b.x + 6, b.y - 4);
+  });
+  if (!lastResults.length) statusEl.textContent = "Yuz topilmadi";
+  else if (statusEl.textContent === "Yuz topilmadi") statusEl.textContent = "";
+}
+
+document.getElementById("saveBtn").onclick = async function () {
+  var input = document.getElementById("nameInput");
+  var name = input.value.trim();
+  if (!name) { statusEl.textContent = "Avval ism kiriting"; return; }
+  if (lastResults.length !== 1) {
+    statusEl.textContent = "Kadrda bitta yuz bo'lishi kerak (topildi: " + lastResults.length + ")";
+    return;
+  }
+  try {
+    await addPerson(name, Array.from(lastResults[0].descriptor));
+    await refreshPeople();
+    input.value = "";
+    statusEl.textContent = "Saqlandi: " + name;
+  } catch (e) {
+    statusEl.textContent = "Saqlashda xatolik: " + e.message;
+  }
+};
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(function () {});
+}
+start();
+</script>
+</body>
+</html>
